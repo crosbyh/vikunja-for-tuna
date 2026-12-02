@@ -77,7 +77,7 @@ public final class VikunjaTasksCatalog: Catalog, StartupScanningCatalog, Catalog
         try first.payload.get(),
         connection: first.connection,
         totalConnections: 1,
-        baseIdentifier: "vikunja.tasks"
+        baseIdentifier: "vikunja.tasks.\(first.connection.id)"
       )
     }
 
@@ -90,7 +90,7 @@ public final class VikunjaTasksCatalog: Catalog, StartupScanningCatalog, Catalog
           payload,
           connection: result.connection,
           totalConnections: totalConnections,
-          baseIdentifier: "vikunja.tasks.\(result.offset)"
+          baseIdentifier: "vikunja.tasks.\(result.connection.id)"
         )
         detail = "Open tasks"
       case .failure(let error):
@@ -98,8 +98,8 @@ public final class VikunjaTasksCatalog: Catalog, StartupScanningCatalog, Catalog
         detail = "Couldn’t load tasks"
       }
       return VikunjaSectionItem(
-        title: result.connection.displayName,
-        id: "vikunja.tasks.connection.\(result.offset)",
+        title: result.connection.label,
+        id: "vikunja.tasks.connection.\(result.connection.id)",
         detail: detail,
         symbolName: "checkmark.circle",
         iconColor: .green,
@@ -181,10 +181,15 @@ public final class VikunjaTasksCatalog: Catalog, StartupScanningCatalog, Catalog
       : []
 
     guard !sections.isEmpty else {
-      return [
-        VikunjaCatalogSupport.emptyItem(
-          title: "No open tasks", message: "Everything in Vikunja is done.")
-      ] + byProject
+      // Only claim "no tasks" when the listing reached its end.
+      let empty: [CatalogItem] =
+        payload.listing.isTruncated
+        ? truncated
+        : [
+          VikunjaCatalogSupport.emptyItem(
+            title: "No open tasks", message: "Everything in Vikunja is done.")
+        ]
+      return empty + byProject
     }
     return sections + byProject + truncated
   }

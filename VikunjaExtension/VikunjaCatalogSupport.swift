@@ -5,13 +5,25 @@ import TunaKit
 struct VikunjaConnection: Sendable {
   let record: ExtensionConnectionRecord
   let accessToken: String
+  /// What tells this connection apart when several are configured (see
+  /// `VikunjaCatalogSupport.connectionLabels`); nil when it is the only one.
+  var disambiguator: String? = nil
 
   var id: String { record.id }
   var displayName: String { record.trimmedDisplayName }
+
+  /// The server's host name, or the URL as entered when it doesn't parse.
+  var host: String {
+    (try? VikunjaServerConfiguration(baseURLString: record.baseURLString))?.webBaseURL.host
+      ?? record.trimmedBaseURLString
+  }
+
+  /// A name to show for this connection that is never blank.
+  var label: String { disambiguator ?? (displayName.isEmpty ? host : displayName) }
 }
 
 /// Posted (object: nil) after this extension writes to Vikunja so catalogs drop cached results.
-let VikunjaDataDidChange = Notification.Name("com.crosbyh.tuna.vikunja.dataDidChange")
+let VikunjaDataDidChange = Notification.Name("TunaVikunja.dataDidChange")
 
 enum VikunjaCatalogSupport {
   static let providerIdentifier = "vikunja"
@@ -34,27 +46,100 @@ enum VikunjaCatalogSupport {
       extensionIdentifier: VikunjaSettings.extensionIdentifier,
       providerIdentifier: providerIdentifier
     )
-    return store.orderedRecords().compactMap { record in
-      guard
-        let accessToken = store.accessToken(for: record)?.trimmingCharacters(
-          in: .whitespacesAndNewlines),
-        !accessToken.isEmpty
-      else { return nil }
-      return VikunjaConnection(record: record, accessToken: accessToken)
+    return labelled(
+      store.orderedRecords().compactMap { record in
+        guard
+          let accessToken = store.accessToken(for: record)?.trimmingCharacters(
+            in: .whitespacesAndNewlines),
+          !accessToken.isEmpty
+        else { return nil }
+        return VikunjaConnection(record: record, accessToken: accessToken)
+      })
+  }
+
+  /// Gives each connection its disambiguator when there are several.
+  static func labelled(_ connections: [VikunjaConnection]) -> [VikunjaConnection] {
+    let labels = connectionLabels(connections)
+    return connections.map { connection in
+      var connection = connection
+      connection.disambiguator = labels[connection.id]
+      return connection
     }
   }
 
   /// The connection that receives tasks added without an explicit project.
-  static func defaultConnection() -> VikunjaConnection? {
+  static func defaultConnection() throws -> VikunjaConnection {
     let store = ExtensionConnectionStore(
       extensionIdentifier: VikunjaSettings.extensionIdentifier,
       providerIdentifier: providerIdentifier
     )
-    let all = connections()
-    if let defaultID = store.defaultRecordID(), let match = all.first(where: { $0.id == defaultID }) {
-      return match
+    return try resolveDefaultConnection(
+      records: store.orderedRecords(),
+      defaultRecordID: store.defaultRecordID(),
+      accessToken: { store.accessToken(for: $0) }
+    )
+  }
+
+  /// Picks the write target from the stored records: the explicit default when one is set,
+  /// otherwise the first record. If that record's token can't be read, or the default names a
+  /// record that is gone while several remain, this throws instead of moving on to another
+  /// account, so a task is never sent somewhere the user didn't choose.
+  static func resolveDefaultConnection(
+    records: [ExtensionConnectionRecord],
+    defaultRecordID: String?,
+    accessToken: (ExtensionConnectionRecord) -> String?
+  ) throws -> VikunjaConnection {
+    guard let first = records.first else { throw VikunjaAPIError.missingConnection }
+    let record: ExtensionConnectionRecord
+    if let defaultRecordID {
+      if let explicit = records.first(where: { $0.id == defaultRecordID }) {
+        record = explicit
+      } else if records.count == 1 {
+        // The default is gone but only one account is left, so there is nothing to confuse.
+        record = first
+      } else {
+        throw VikunjaAPIError.defaultConnectionMissing
+      }
+    } else {
+      record = first
     }
-    return all.first
+    let token = accessToken(record)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard !token.isEmpty else {
+      let name = record.trimmedDisplayName
+      throw VikunjaAPIError.connectionTokenUnavailable(
+        name.isEmpty ? record.trimmedBaseURLString : name)
+    }
+    return VikunjaConnection(record: record, accessToken: token)
+  }
+
+  /// Labels that tell several connections apart, keyed by connection id. Each is the display
+  /// name (or the server host when there is none); connections that would still read the same
+  /// get the host added, then the account's user name, then their position. The labels are
+  /// always distinct. Empty for a single connection.
+  static func connectionLabels(_ connections: [VikunjaConnection]) -> [String: String] {
+    guard connections.count > 1 else { return [:] }
+    var labels = connections.map { $0.displayName.isEmpty ? $0.host : $0.displayName }
+
+    /// Rewrites the labels that are shared by more than one connection.
+    func refine(_ rewrite: (_ label: String, _ connection: VikunjaConnection, _ position: Int) -> String) {
+      let groups = Dictionary(grouping: labels.indices) { labels[$0].lowercased() }
+      for indices in groups.values where indices.count > 1 {
+        for (position, index) in indices.sorted().enumerated() {
+          labels[index] = rewrite(labels[index], connections[index], position + 1)
+        }
+      }
+    }
+    refine { label, connection, _ in
+      connection.displayName.isEmpty || connection.host.isEmpty
+        ? label : "\(label) (\(connection.host))"
+    }
+    refine { label, connection, _ in
+      let user = connection.record.userName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      return user.isEmpty ? label : "\(label), \(user)"
+    }
+    refine { label, _, position in "\(label) #\(position)" }
+
+    return Dictionary(uniqueKeysWithValues: zip(connections.map(\.id), labels))
   }
 
   static func connection(id: String) -> VikunjaConnection? {
@@ -85,16 +170,25 @@ enum VikunjaCatalogSupport {
   static func errorItem(_ error: Error, connection: VikunjaConnection? = nil) -> CatalogMessageItem {
     let title = (error as? VikunjaAPIError)?.title ?? "Vikunja request failed"
     return CatalogMessageItem(
-      title: connection.map { "\($0.displayName): \(title)" } ?? title,
+      title: connection.map { "\($0.label): \(title)" } ?? title,
       message: error.localizedDescription,
       symbolName: "exclamationmark.triangle",
       tintColor: .systemOrange
     )
   }
 
-  /// Shown after a task listing that stopped at the page limit.
+  /// Shown after a task listing that stopped before the server's last page.
   static func truncatedItem(shown: Int, searching: Bool) -> CatalogMessageItem {
-    CatalogMessageItem(
+    guard shown > 0 else {
+      // The server announced tasks but sent none: don't let that read as "nothing to do".
+      return CatalogMessageItem(
+        title: "Task list incomplete",
+        message: "Vikunja stopped sending tasks before the end of the list. Try again.",
+        symbolName: "ellipsis.circle",
+        tintColor: .systemOrange
+      )
+    }
+    return CatalogMessageItem(
       title: "Showing the first \(shown) tasks",
       message: searching
         ? "Refine the search to find tasks past the first \(shown)."
@@ -189,7 +283,7 @@ enum VikunjaCatalogSupport {
   ) -> String {
     var parts: [String] = []
     if totalConnections > 1, let connection {
-      parts.append(connection.displayName)
+      parts.append(connection.label)
     }
     if let projectTitle, !projectTitle.isEmpty {
       parts.append(projectTitle)
@@ -281,21 +375,39 @@ enum VikunjaCatalogSupport {
     return .later
   }
 
-  /// Dated tasks first (soonest first), then undated by title.
-  static func sortedByDue(_ tasks: [VikunjaTask]) -> [VikunjaTask] {
-    tasks.sorted { lhs, rhs in
-      switch (lhs.dueDate, rhs.dueDate) {
-      case (let l?, let r?) where l != r:
-        return l < r
-      case (.some, .none):
-        return true
-      case (.none, .some):
-        return false
-      default:
-        if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
-        return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
-      }
+  /// Due order: dated tasks first (soonest first), then higher priority, then title.
+  /// `.orderedSame` means the two tasks tie on all three.
+  static func compareByDue(_ lhs: VikunjaTask, _ rhs: VikunjaTask) -> ComparisonResult {
+    switch (lhs.dueDate, rhs.dueDate) {
+    case (let l?, let r?) where l != r:
+      return l < r ? .orderedAscending : .orderedDescending
+    case (.some, .none):
+      return .orderedAscending
+    case (.none, .some):
+      return .orderedDescending
+    default:
+      break
     }
+    if lhs.priority != rhs.priority {
+      return lhs.priority > rhs.priority ? .orderedAscending : .orderedDescending
+    }
+    return lhs.title.localizedCaseInsensitiveCompare(rhs.title)
+  }
+
+  /// Whether `lhs` comes before `rhs` in due order, with `tieBreak` deciding full ties.
+  static func precedesByDue(
+    _ lhs: VikunjaTask, _ rhs: VikunjaTask, tieBreak: @autoclosure () -> Bool
+  ) -> Bool {
+    switch compareByDue(lhs, rhs) {
+    case .orderedAscending: return true
+    case .orderedDescending: return false
+    case .orderedSame: return tieBreak()
+    }
+  }
+
+  /// Tasks from one connection in due order, ties broken by task id.
+  static func sortedByDue(_ tasks: [VikunjaTask]) -> [VikunjaTask] {
+    tasks.sorted { precedesByDue($0, $1, tieBreak: $0.id < $1.id) }
   }
 
   /// Maps a Vikunja hex color to the nearest Tuna catalog icon tint.
@@ -365,12 +477,13 @@ enum VikunjaSort {
   }
 
   static let options: [CatalogSortOption] = [
-    CatalogSortOption(id: dueOptionID, title: "Due Date", detail: "Soonest first", comparator: compareByDue),
+    CatalogSortOption(id: dueOptionID, title: "Due Date", detail: "Soonest first", comparator: dueSortPrecedes),
     .nameAscending,
     .nameDescending,
   ]
 
-  static func compareByDue(_ lhs: CatalogItem, _ rhs: CatalogItem) -> Bool {
+  /// The Due Date sort: whether `lhs` is listed before `rhs`. A strict ordering.
+  static func dueSortPrecedes(_ lhs: CatalogItem, _ rhs: CatalogItem) -> Bool {
     switch (lhs, rhs) {
     case (let l as VikunjaSectionItem, let r as VikunjaSectionItem):
       if l.sortOrder != r.sortOrder { return l.sortOrder < r.sortOrder }
@@ -379,7 +492,8 @@ enum VikunjaSort {
     case (_, is VikunjaSectionItem):
       return false
     case (let l as VikunjaTaskItem, let r as VikunjaTaskItem):
-      return VikunjaCatalogSupport.sortedByDue([l.task, r.task]).first?.id == l.task.id
+      // Task ids repeat across servers; the item id is qualified by connection.
+      return VikunjaCatalogSupport.precedesByDue(l.task, r.task, tieBreak: l.id < r.id)
     case (is VikunjaTaskItem, _):
       return true
     case (_, is VikunjaTaskItem):

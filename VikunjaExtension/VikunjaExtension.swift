@@ -33,7 +33,8 @@ public final class VikunjaExtension: Extension {
           name: "Vikunja",
           presentation: .liveSearch,
           description: "Search open tasks as you type, or browse them grouped by due date.",
-          enabledByDefault: true
+          enabledByDefault: true,
+          initialGlobalScope: .none
         ),
         CatalogDeclaration(
           id: Self.projectsCatalogIdentifier,
@@ -41,7 +42,8 @@ public final class VikunjaExtension: Extension {
           name: "Projects",
           presentation: .source,
           description: "Vikunja projects; browse into one to see its open tasks.",
-          enabledByDefault: true
+          enabledByDefault: true,
+          initialGlobalScope: .none
         ),
       ],
       actionCatalogs: [
@@ -111,6 +113,6 @@ enum VikunjaSettings {
 }
 
 extension TypeID {
-  static let vikunjaTask = TypeID("com.crosbyh.tuna.type.vikunja-task")
-  static let vikunjaProject = TypeID("com.crosbyh.tuna.type.vikunja-project")
+  static let vikunjaTask = TypeID("com.tuna.type.vikunja-task")
+  static let vikunjaProject = TypeID("com.tuna.type.vikunja-project")
 }

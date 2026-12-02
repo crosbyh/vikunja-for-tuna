@@ -118,6 +118,8 @@ final class VikunjaProjectItem: CatalogEntity, CatalogHierarchyNode, CopyReprese
 
   override var detail: String? {
     var parts: [String] = []
+    // With several connections, say which one: same-titled projects exist on each.
+    if let disambiguator = connection.disambiguator { parts.append(disambiguator) }
     if projectPath != project.title {
       parts.append(projectPath)
     } else {
@@ -128,7 +130,8 @@ final class VikunjaProjectItem: CatalogEntity, CatalogHierarchyNode, CopyReprese
   }
 
   override var searchKeys: [String] {
-    [title, projectPath]
+    guard let disambiguator = connection.disambiguator else { return [title, projectPath] }
+    return [title, projectPath, disambiguator, connection.host]
   }
 
   override func preview(maxDimension: CGFloat) -> CatalogItemPreview {
@@ -175,10 +178,12 @@ final class VikunjaProjectItem: CatalogEntity, CatalogHierarchyNode, CopyReprese
             listing.isTruncated
             ? [VikunjaCatalogSupport.truncatedItem(shown: tasks.count, searching: false)] : []
           childrenStore.value = tasks.isEmpty
-            ? [
-              VikunjaCatalogSupport.emptyItem(
-                title: "No open tasks", message: "Every task in \(project.title) is done.")
-            ]
+            ? (listing.isTruncated
+              ? truncated
+              : [
+                VikunjaCatalogSupport.emptyItem(
+                  title: "No open tasks", message: "Every task in \(project.title) is done.")
+              ])
             : tasks.map {
               VikunjaCatalogSupport.makeTaskItem(
                 $0, projectTitle: nil, connection: connection, totalConnections: 1,

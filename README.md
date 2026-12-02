@@ -42,25 +42,35 @@ urgent ones an orange mark.
    Projects read is needed to list projects).
 2. In Tuna, open **Settings → Extensions → Vikunja** and click **Add Connection**. Enter your
    server URL (for example `https://tasks.example.com`) and the token. The URL must use
-   HTTPS; plain `http://` is refused (except for `localhost`) because the token is sent with
-   every request. Several connections (several servers) are supported; results are grouped
-   per connection when there is more than one, and a connection that fails shows its error
-   in its own group without hiding the others.
+   HTTPS; plain `http://` is refused because the token is sent with every request. The only
+   exceptions are `localhost` and literal loopback addresses (`127.0.0.1`, `[::1]`).
+   Several connections (several servers) are supported; results are grouped per connection
+   when there is more than one. Tasks, projects, groups, and errors then show their
+   connection's name; connections that share a name also get the server host, then the
+   account's user name, then a number, so no two read the same. A connection that fails
+   shows its error in its own group without hiding the others.
 3. Optionally change **Default project** in the extension settings. It accepts a project
    title (case-insensitive) or a numeric project id and falls back to *Inbox*, then the first
-   project.
+   project. Tasks added without choosing a project go to the default connection (the first
+   one until you pick another). If that connection's token can't be read, or it was removed
+   while several others remain, the add fails with a message; it never falls back to a
+   different account.
 
 ## Privacy
 
 The extension talks only to the Vikunja server you configure, over HTTPS, using your API
 token from the macOS Keychain (managed by Tuna's connection store). Nothing is sent
-anywhere else. Requests are only made when you search, browse, or run an action; there is no
+anywhere else: a redirect to a different host or port, or from HTTPS to HTTP, is refused
+rather than followed. Requests give up after 20 seconds without a response (60 seconds in
+any case) and are only made when you search, browse, or run an action; there is no
 background polling. Project lists are cached in memory for 60 seconds so task rows can show
 project names.
 
-Listings are paged from the server. Projects are always fetched in full. Task lists stop at
-300 open tasks (100 for a search) to keep the launcher responsive; when a list is cut off,
-a “Showing the first N tasks” row says so. Search or open Vikunja to reach the rest.
+Listings are paged from the server, following its pagination headers. Projects are always
+fetched in full. Task lists stop after six pages (two for a search) to keep the launcher
+responsive: 300 open tasks (100 for a search), or fewer if the server's administrator has
+capped the page size below 50. When a list is cut off, a “Showing the first N tasks” row
+says so. Search or open Vikunja to reach the rest.
 
 Writes performed: creating tasks (`PUT /projects/{id}/tasks`) and completing tasks
 (`GET` then `POST /tasks/{id}`). The extension never deletes anything; the live API test
@@ -93,8 +103,9 @@ Store extensions ship from the TunaExtensions repository, so this repo is the up
 1. Bump `CFBundleShortVersionString` / `CFBundleVersion` in `Info.plist` and add a
    `CHANGELOG.md` entry.
 2. `./scripts/sync-to-tunaextensions ../TunaExtensions` (a clone of your TunaExtensions fork
-   on a feature branch). The script swaps the signing team to the upstream one; the
-   per-extension `README.md` in TunaExtensions is maintained by hand.
+   on a feature branch). The script swaps the signing team and bundle IDs to the upstream
+   ones. The per-extension `README.md` in TunaExtensions is maintained by hand; the script
+   says so when its Setup or Privacy section no longer matches this one.
 3. In that checkout: `./scripts/tuna-extension build --scheme VikunjaExtension --release`,
    `make test`, commit, push, and open or update the pull request. The scripts
 are adapted from [tunaformac/TunaExtensions](https://github.com/tunaformac/TunaExtensions)
@@ -123,7 +134,7 @@ ed25519 PEM file. Compatibility floors come from the Swift declaration
 Catalog, action, and type IDs are public API (they end up in hotkeys, rankings, and
 `tuna://` URLs). Do not rename: `vikunja`, `vikunja.projects`, `vikunja.actions`,
 `open-task`, `open-project`, `mark-done`, `add-task`, `add-task-to-project`, `to`,
-`com.crosbyh.tuna.type.vikunja-task`, `com.crosbyh.tuna.type.vikunja-project`,
+`com.tuna.type.vikunja-task`, `com.tuna.type.vikunja-project`,
 connection provider `vikunja`, setting `DefaultProject`.
 
 ## License

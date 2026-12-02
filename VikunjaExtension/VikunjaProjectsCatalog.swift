@@ -106,8 +106,8 @@ public final class VikunjaProjectsCatalog: Catalog, RescanSchedulingCatalog,
         } else {
           topLevel.append(
             VikunjaSectionItem(
-              title: result.connection.displayName,
-              id: "vikunja.projects.connection.\(result.offset)",
+              title: result.connection.label,
+              id: "vikunja.projects.connection.\(result.connection.id)",
               detail: roots.count == 1 ? "1 project" : "\(roots.count) projects",
               symbolName: "folder",
               iconColor: .blue,
@@ -119,8 +119,8 @@ public final class VikunjaProjectsCatalog: Catalog, RescanSchedulingCatalog,
         // Keep healthy connections browsable; the failing one shows its error in place.
         topLevel.append(
           VikunjaSectionItem(
-            title: result.connection.displayName,
-            id: "vikunja.projects.connection.\(result.offset)",
+            title: result.connection.label,
+            id: "vikunja.projects.connection.\(result.connection.id)",
             detail: "Couldn’t load projects",
             symbolName: "folder",
             iconColor: .blue,

@@ -168,10 +168,7 @@ enum VikunjaActions {
         projectID = project.project.id
         projectTitle = project.project.title
       } else {
-        guard let defaultConnection = VikunjaCatalogSupport.defaultConnection() else {
-          throw VikunjaAPIError.missingConnection
-        }
-        connection = defaultConnection
+        connection = try VikunjaCatalogSupport.defaultConnection()
         let client = try VikunjaAPIClient(connection: connection)
         let projects = try await VikunjaProjectCache.shared.projects(for: connection, client: client)
         let preference = VikunjaSettings.defaultProject

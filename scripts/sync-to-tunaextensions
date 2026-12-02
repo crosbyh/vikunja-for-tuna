@@ -3,15 +3,17 @@
 #
 #   ./scripts/sync-to-tunaextensions [/path/to/TunaExtensions]   (default: ../TunaExtensions)
 #
-# Copies VikunjaExtension/ (sources, project, icon, changelog, README), refreshes the
-# screenshots under media/screenshots/vikunja/, and swaps the signing team for the upstream
-# one. Review `git status` in the TunaExtensions checkout afterwards, then commit and open or
+# Copies VikunjaExtension/ (sources, project, icon, changelog, STORE.md), refreshes the
+# screenshots under media/screenshots/vikunja/, and swaps the signing team and bundle ID for
+# the upstream ones (extension policy P1: com.brnbw.tuna.plugins.<name>). Review `git status` in the TunaExtensions checkout afterwards, then commit and open or
 # update the pull request.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST="${1:-$ROOT/../TunaExtensions}"
 UPSTREAM_TEAM="DDB8SQMXS9"
+LOCAL_BUNDLE_ID="com.crosbyh.tuna.vikunja"
+UPSTREAM_BUNDLE_ID="com.brnbw.tuna.plugins.vikunja"
 
 [[ -d "$DEST/scripts" && -f "$DEST/Makefile" ]] || {
   echo "error: $DEST does not look like a TunaExtensions checkout" >&2
@@ -30,7 +32,31 @@ rsync -a --delete "$ROOT/media/screenshots/" "$DEST/media/screenshots/vikunja/"
 sed -i '' "s/DEVELOPMENT_TEAM = [A-Z0-9]*;/DEVELOPMENT_TEAM = $UPSTREAM_TEAM;/g" \
   "$DEST/VikunjaExtension/VikunjaExtension.xcodeproj/project.pbxproj"
 
-grep -q 'VikunjaExtension' "$DEST/Makefile" || echo "note: add VikunjaExtension to EXTENSION_SCHEMES in $DEST/Makefile" >&2
+sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER = $LOCAL_BUNDLE_ID;/PRODUCT_BUNDLE_IDENTIFIER = $UPSTREAM_BUNDLE_ID;/g" \
+  "$DEST/VikunjaExtension/VikunjaExtension.xcodeproj/project.pbxproj"
+
+sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER = com\.crosbyh\.VikunjaExtensionTests;/PRODUCT_BUNDLE_IDENTIFIER = com.brnbw.VikunjaExtensionTests;/g" \
+  "$DEST/VikunjaExtension/VikunjaExtension.xcodeproj/project.pbxproj"
+
+# The upstream README is maintained by hand, but its user-facing sections must say what this
+# one says (policy P2/P10).
+section() { sed -n "/^## $2\$/,/^## /p" "$1" | sed '$d'; }
+for heading in Setup Privacy; do
+  if [[ -f "$DEST/VikunjaExtension/README.md" ]] \
+    && ! diff -q <(section "$ROOT/README.md" "$heading") <(section "$DEST/VikunjaExtension/README.md" "$heading") >/dev/null; then
+    echo "note: the \"$heading\" section of $DEST/VikunjaExtension/README.md differs from README.md here; update it" >&2
+  elif [[ ! -f "$DEST/VikunjaExtension/README.md" ]]; then
+    echo "note: $DEST/VikunjaExtension/README.md is missing; write it from README.md here" >&2
+    break
+  fi
+done
+
+if [[ -f "$DEST/extension-schemes.txt" ]]; then
+  grep -qx 'VikunjaExtension' "$DEST/extension-schemes.txt" || echo "note: add VikunjaExtension to $DEST/extension-schemes.txt (folder order)" >&2
+else
+  grep -q 'VikunjaExtension' "$DEST/Makefile" || echo "note: add VikunjaExtension to EXTENSION_SCHEMES in $DEST/Makefile" >&2
+fi
+grep -q 'VikunjaExtension' "$DEST/README.md" || echo "note: add a Vikunja row to the extension table in $DEST/README.md" >&2
 grep -q 'VikunjaExtension.xcodeproj' "$DEST/TunaExtensions.xcworkspace/contents.xcworkspacedata" || echo "note: add the project to TunaExtensions.xcworkspace" >&2
 
 echo "Synced into $DEST (VikunjaExtension/README.md is maintained separately there)."

@@ -76,9 +76,43 @@ struct VikunjaServerConfiguration: Sendable, Equatable {
     self.apiBaseURL = webBaseURL.appending(path: "api/v1")
   }
 
+  /// True only for `localhost` and literal loopback addresses (127.0.0.0/8 and ::1). A DNS name
+  /// that merely looks like one, such as `127.example.com`, is not loopback.
   static func isLoopback(host: String) -> Bool {
-    let lowered = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-    return lowered == "localhost" || lowered == "::1" || lowered.hasPrefix("127.")
+    var literal = host.lowercased()
+    if literal.hasPrefix("["), literal.hasSuffix("]") {
+      literal = String(literal.dropFirst().dropLast())
+    }
+    if literal == "localhost" { return true }
+
+    // Strict dotted quad: exactly four decimal octets, the first being 127.
+    let octets = literal.split(separator: ".", omittingEmptySubsequences: false)
+    if octets.count == 4,
+      octets.allSatisfy({ part in
+        // No leading zeros: the system resolver doesn't read `08` as an address octet.
+        !part.isEmpty && part.count <= 3 && part.allSatisfy { $0.isASCII && $0.isNumber }
+          && (part.count == 1 || part.first != "0") && Int(part)! <= 255
+      })
+    {
+      return octets[0] == "127"
+    }
+
+    var address = in6_addr()
+    guard literal.contains(":"), inet_pton(AF_INET6, literal, &address) == 1 else { return false }
+    var loopback = in6addr_loopback
+    return memcmp(&address, &loopback, MemoryLayout<in6_addr>.size) == 0
+  }
+
+  /// Scheme, host, and port identify where the API token may be sent.
+  static func isSameOrigin(_ lhs: URL, _ rhs: URL) -> Bool {
+    func port(_ url: URL) -> Int? {
+      url.port ?? (url.scheme?.lowercased() == "https" ? 443 : url.scheme?.lowercased() == "http" ? 80 : nil)
+    }
+    guard let lhsScheme = lhs.scheme?.lowercased(), let lhsHost = lhs.host?.lowercased() else {
+      return false
+    }
+    return lhsScheme == rhs.scheme?.lowercased() && lhsHost == rhs.host?.lowercased()
+      && port(lhs) == port(rhs)
   }
 
   func taskURL(id: Int) -> URL {
@@ -102,6 +136,10 @@ enum VikunjaAPIError: LocalizedError, Equatable {
   case unexpectedStatus(Int, String?)
   case decoding
   case projectNotFound(String)
+  case redirectRefused
+  case incompleteListing
+  case connectionTokenUnavailable(String)
+  case defaultConnectionMissing
 
   var title: String {
     switch self {
@@ -116,6 +154,10 @@ enum VikunjaAPIError: LocalizedError, Equatable {
     case .unexpectedStatus: return "Vikunja request failed"
     case .decoding: return "Vikunja response error"
     case .projectNotFound: return "Default project not found"
+    case .redirectRefused: return "Vikunja redirect refused"
+    case .incompleteListing: return "Vikunja list incomplete"
+    case .connectionTokenUnavailable: return "Reconnect Vikunja"
+    case .defaultConnectionMissing: return "Choose a default Vikunja connection"
     }
   }
 
@@ -146,6 +188,17 @@ enum VikunjaAPIError: LocalizedError, Equatable {
       return "Could not parse the Vikunja response."
     case .projectNotFound(let name):
       return "No project matches “\(name)”. Change the default project in extension settings."
+    case .redirectRefused:
+      return
+        "The server redirected to a different address, so the API token was not sent. Check the Vikunja URL in the connection settings."
+    case .incompleteListing:
+      return "Vikunja stopped returning results before the end of the list. Try again."
+    case .connectionTokenUnavailable(let name):
+      return
+        "The API token for “\(name)” could not be read, so nothing was sent. Reconnect it in extension settings, or choose another default connection."
+    case .defaultConnectionMissing:
+      return
+        "The default connection no longer exists, so nothing was sent. Choose a default connection in extension settings."
     }
   }
 }
@@ -165,18 +218,28 @@ struct VikunjaAPIClient: Sendable {
   static let maxSearchPages = 2
   /// Safety stop for listings that should be complete (projects).
   private static let maxPagesUnbounded = 1_000
+  static let requestTimeout: TimeInterval = 20
+
+  /// Ephemeral, so responses, cookies, and credentials are never written to disk. Requests
+  /// fail after `requestTimeout` without data, and after 60 seconds whatever happens.
+  static let defaultSession: URLSession = {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.timeoutIntervalForRequest = requestTimeout
+    configuration.timeoutIntervalForResource = 60
+    return URLSession(configuration: configuration)
+  }()
 
   let server: VikunjaServerConfiguration
   private let token: String
   private let session: URLSession
 
-  init(connection: VikunjaConnection, session: URLSession = .shared) throws {
+  init(connection: VikunjaConnection, session: URLSession = VikunjaAPIClient.defaultSession) throws {
     self.token = connection.accessToken
     self.server = try VikunjaServerConfiguration(baseURLString: connection.record.baseURLString)
     self.session = session
   }
 
-  init(server: VikunjaServerConfiguration, token: String, session: URLSession = .shared) {
+  init(server: VikunjaServerConfiguration, token: String, session: URLSession = VikunjaAPIClient.defaultSession) {
     self.server = server
     self.token = token
     self.session = session
@@ -185,8 +248,10 @@ struct VikunjaAPIClient: Sendable {
   // MARK: Projects
 
   func fetchProjects() async throws -> [VikunjaProject] {
-    let (payloads, _) = try await fetchPaged(
+    let (payloads, isTruncated) = try await fetchPaged(
       path: "projects", queryItems: [], maxPages: Self.maxPagesUnbounded)
+    // Projects are targets for new tasks, so a partial list is an error, not a shorter list.
+    guard !isTruncated else { throw VikunjaAPIError.incompleteListing }
     return payloads.compactMap(Self.parseProject)
       .filter { $0.id > 0 && !$0.isArchived }
   }
@@ -258,14 +323,17 @@ struct VikunjaAPIClient: Sendable {
 
   // MARK: Requests
 
-  /// Follows Vikunja's pagination headers. `isTruncated` is true when pages remain after
-  /// `maxPages`.
+  /// Follows Vikunja's `x-pagination-total-pages` header, which is authoritative: servers may
+  /// cap the page size below `perPage`, so a short page does not mean the last page. Without a
+  /// usable header, pages are fetched until one comes back empty or repeats rows already seen.
+  /// `isTruncated` is true whenever the listing stops before the server's last page.
   private func fetchPaged(
     path: String,
     queryItems: [URLQueryItem],
     maxPages: Int
   ) async throws -> (items: [[String: Any]], isTruncated: Bool) {
     var collected: [[String: Any]] = []
+    var seenIDs = Set<Int>()
     for page in 1...max(1, maxPages) {
       let items = queryItems + [
         URLQueryItem(name: "per_page", value: "\(Self.perPage)"),
@@ -275,11 +343,22 @@ struct VikunjaAPIClient: Sendable {
       guard let array = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
         throw VikunjaAPIError.decoding
       }
-      collected.append(contentsOf: array)
+      // Rows a server sends twice (one that ignores `page`, say) are kept once.
+      let fresh = array.filter { row in
+        guard let id = row["id"] as? Int else { return true }
+        return seenIDs.insert(id).inserted
+      }
+      collected.append(contentsOf: fresh)
 
-      let totalPages =
-        response.value(forHTTPHeaderField: "x-pagination-total-pages").flatMap(Int.init) ?? 1
-      if array.count < Self.perPage || page >= totalPages {
+      // A proxy may merge repeated headers into "3, 3"; read the first value.
+      let totalPages = response.value(forHTTPHeaderField: "x-pagination-total-pages")?
+        .split(separator: ",").first
+        .flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+      if let totalPages, totalPages >= 1 {
+        if page >= totalPages { return (collected, false) }
+        // An empty page before the announced end: stop rather than loop, and say so.
+        if array.isEmpty { return (collected, true) }
+      } else if fresh.isEmpty {
         return (collected, false)
       }
     }
@@ -311,6 +390,7 @@ struct VikunjaAPIClient: Sendable {
 
     var request = URLRequest(url: url)
     request.httpMethod = method
+    request.timeoutInterval = Self.requestTimeout
     request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     request.setValue("application/json", forHTTPHeaderField: "Accept")
     request.setValue("Tuna-Vikunja-Extension", forHTTPHeaderField: "User-Agent")
@@ -319,10 +399,20 @@ struct VikunjaAPIClient: Sendable {
       request.httpBody = try JSONSerialization.data(withJSONObject: body)
     }
 
-    let (data, response) = try await session.data(for: request)
+    let redirectGuard = VikunjaRedirectGuard(origin: server.apiBaseURL)
+    let data: Data
+    let response: URLResponse
+    do {
+      (data, response) = try await session.data(for: request, delegate: redirectGuard)
+    } catch {
+      // The guard cancels the request when it refuses a redirect.
+      if redirectGuard.didRefuse { throw VikunjaAPIError.redirectRefused }
+      throw error
+    }
     guard let http = response as? HTTPURLResponse else {
       throw VikunjaAPIError.unexpectedStatus(-1, nil)
     }
+    if redirectGuard.didRefuse { throw VikunjaAPIError.redirectRefused }
     guard (200...299).contains(http.statusCode) else {
       throw Self.mapError(status: http.statusCode, data: data)
     }
@@ -394,5 +484,43 @@ struct VikunjaAPIClient: Sendable {
   static func parseDate(_ value: String?) -> Date? {
     guard let value, !value.isEmpty, !value.hasPrefix("0001-01-01") else { return nil }
     return dateFormatter.date(from: value) ?? fractionalDateFormatter.date(from: value)
+  }
+}
+
+/// Keeps the bearer token on the configured origin: a redirect is followed only when it stays
+/// on the same scheme, host, and port. Anything else (another host, or HTTPS to HTTP) is
+/// refused: the request is cancelled before anything is sent to the new address, and fails
+/// with `redirectRefused`.
+final class VikunjaRedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+  private let origin: URL
+  private let lock = NSLock()
+  private var refused = false
+
+  init(origin: URL) {
+    self.origin = origin
+  }
+
+  var didRefuse: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return refused
+  }
+
+  func urlSession(
+    _ session: URLSession,
+    task: URLSessionTask,
+    willPerformHTTPRedirection response: HTTPURLResponse,
+    newRequest request: URLRequest,
+    completionHandler: @escaping (URLRequest?) -> Void
+  ) {
+    if let target = request.url, VikunjaServerConfiguration.isSameOrigin(origin, target) {
+      completionHandler(request)
+      return
+    }
+    lock.lock()
+    refused = true
+    lock.unlock()
+    completionHandler(nil)
+    task.cancel()
   }
 }
