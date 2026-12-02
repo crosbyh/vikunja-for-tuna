@@ -317,10 +317,6 @@ struct VikunjaAPIClient: Sendable {
     return task
   }
 
-  func deleteTask(id: Int) async throws {
-    _ = try await perform(path: "tasks/\(id)", method: "DELETE", queryItems: [])
-  }
-
   // MARK: Requests
 
   /// Follows Vikunja's `x-pagination-total-pages` header, which is authoritative: servers may
@@ -375,7 +371,8 @@ struct VikunjaAPIClient: Sendable {
     return object
   }
 
-  private func perform(
+  /// Internal rather than private so the live tests can clean up after themselves.
+  func perform(
     path: String,
     method: String,
     queryItems: [URLQueryItem],

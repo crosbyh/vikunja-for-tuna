@@ -128,3 +128,11 @@ private func XCTAssertThrowsErrorAsync<T>(
     handler(error)
   }
 }
+
+/// The extension never deletes anything, so this lives with the live tests: it removes the one
+/// task they create.
+extension VikunjaAPIClient {
+  fileprivate func deleteTask(id: Int) async throws {
+    _ = try await perform(path: "tasks/\(id)", method: "DELETE", queryItems: [])
+  }
+}
